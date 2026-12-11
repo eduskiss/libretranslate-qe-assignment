@@ -65,13 +65,54 @@ Out of scope for 40 min: real multi-replica tests (documented in the brief inste
 - **Run:** `pip install -r requirements.txt` then `pytest -v`
 - **Init time:** the first startup downloads the models (several minutes). The `lt-models` volume keeps them for later runs. The test fixture waits for readiness before any test runs.
 
-## Architectural Brief. _TBD_
+## Architectural Brief
 
-- **Production deployment (K8s, N replicas):** shared state (rate-limit storage, the per-pod SQLite key database), API-key and rate-limit enforcement across pods, model initialization (readiness and startup probes, cold start), request routing (LB stickiness, X-Forwarded-For trust), resource contention (CPU/RAM per translation, worker count, HPA). For each: the risk, then the safeguard.
-- **Testability:** the single code change we'd make (candidate: a `/health/ready` endpoint plus rate-limit headers `X-RateLimit-Remaining`, or an injectable clock/limiter storage).
-- **CI/CD:** a pre-baked image with the models included, or a cached models volume, so PR builds skip the 5-minute download.
-- **Troubleshooting intermittent 500s while CI is green:** the telemetry and logs we'd check first.
-- **Execution proof:** the pytest output, pasted or linked from `docs/execution-proof.txt`.
+### 1. Production deployment (Kubernetes, N replicas behind a load balancer)
+
+| Area | Risk / failure mode | Safeguard |
+|---|---|---|
+| **Shared state: rate limits** | `--req-limit-storage` defaults to `memory://`. Counters are kept per worker process, and the image runs 4 gunicorn workers per pod. A tenant's effective limit is therefore about `limit × workers × pods`, and it changes as the HPA scales. | Set `--req-limit-storage redis://…` to a Redis shared by all pods (HA, with persistence off). Add a test that sends limit + 1 requests through the LB and asserts the 429 arrives on exactly request limit + 1. |
+| **Shared state: flood ban and secrets** | `--shared-storage` also defaults to `memory://`. Bans are per pod, so a banned IP gets through on another pod. With `--require-api-key-secret`, each pod's scheduler rotates its own secret, so the frontend's secret is valid on one pod only. That gives intermittent 400s. | Point `--shared-storage` at the same Redis. Run the scheduler on one pod only (or use a leader lock). |
+| **API-key enforcement** | (a) `--api-keys` on its own does **not** require a key. Anonymous calls fall back to the per-IP limit (fails open). (b) Keys live in a per-pod SQLite file (`db/api_keys.db`), so issuing or revoking a key reaches only one pod and the pods drift apart. (c) An invalid key returns 403 but a missing key returns 400, so the contract is inconsistent. | Require keys explicitly (`--require-api-key-origin`/`-secret`, or an auth check at the ingress/gateway). Use `--api-keys-remote` or a shared database as the single source of truth for keys. Add contract tests for 400/403/429. Alert on anonymous traffic share. |
+| **Model initialization** | Models download and load at startup (several minutes). A pod that receives traffic before it is ready returns errors or timeouts. Downloading on every pod start also hits the network and the model index. | Pre-bake the models into the image, or mount them read-only from a PVC. Use a `startupProbe` with a generous budget and a `readinessProbe` that does a real tiny `/translate`, not just `/languages`. |
+| **Request routing** | The per-IP fallback limit relies on the client IP. Behind an LB every request comes from the LB's IP (one shared bucket for all tenants), or, with `--trust-forwarded-for`, the client can spoof `X-Forwarded-For`. Long translations combined with LB or ingress timeouts lead to 502/504. | Trust `X-Forwarded-For` only from the ingress hop (the ingress overwrites the header rather than appending). Align the ingress, gunicorn `--timeout` and client timeouts. No sticky sessions should be needed once state is shared. |
+| **Resource contention** | Translation is CPU- and RAM-heavy. Each gunicorn worker loads its own copy of the models, so memory grows with the worker count. OOM kills and CPU throttling cause latency spikes, worker timeouts and 500s. One noisy tenant can starve the others. | Set CPU/memory requests equal to limits, size workers to the cores available, and use `--char-limit` and per-key `char_limit`. Run the HPA on CPU or in-flight requests. Load-test per tenant. Consider separate node pools or per-tier deployments for large tenants. |
+
+### 2. Testability: the single code change
+
+**Turn on rate-limit response headers** (`headers_enabled=True` on the Flask-Limiter instance in `app.py`), so every response carries `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset` and `Retry-After`.
+
+Why this change:
+- **Black-box observability:** at the moment the only signal is a 429 at some unknown point. With the headers, a test can assert that the limit **in force** is the tenant's (`Limit == 5` for tenant-A, `100` for tenant-B) from the very first request.
+- **Deterministic, fast tests:** the test asserts that `Remaining` goes down by 1 per request. It no longer has to spam requests and guess. The header also exposes the per-worker and per-pod counter bug at once, because `Remaining` jumps around between requests.
+- **Verifies the production fix:** the same assertion run through the LB proves the counters are shared across replicas after Redis is enabled.
+- **Clients benefit too:** well-behaved clients can back off using `Retry-After`.
+- Very low risk: a one-line change, and the library supports it already.
+
+### 3. CI/CD: removing the 5-minute model download from PR builds
+
+- **Pre-baked model image:** a scheduled or main-branch pipeline builds `lt-models:<argos-index-version>` with `--load-only` set to the languages under test (and the full set for release builds), then pushes it to the registry. PR builds `FROM` that image, or mount its layer, so pulling it takes seconds and the layer is cached on the runners.
+- **Cache key = model index version + language list.** The cache rebuilds only when that key changes, not on every PR.
+- **Two test tiers:** PR builds run the API/contract tests (like this suite) against a 2-language image. The full model matrix runs nightly or on release.
+- **Fallback:** where custom images aren't possible, use CI cache restore (e.g. `actions/cache`) of `~/.local/share/argos-translate` keyed the same way.
+- The readiness gate (poll for one warm-up translation) stays in the suite, so a slow runner gives a clear "not ready" failure rather than random test failures.
+
+### 4. Production troubleshooting: intermittent HTTP 500s while CI is green
+
+"Intermittent" plus "CI green" points to something that differs between environments: load, state, pods or data. What we'd check first, in order:
+
+1. **Error rate by pod/replica** (ingress and LB metrics, plus `--metrics` Prometheus `libretranslate_http_request_duration_seconds{status="500"}`). If the 500s come from one pod, suspect a bad node, an OOM, or a pod that missed its model load.
+2. **Pod events and restarts:** `kubectl get events`, `OOMKilled`, liveness-probe failures, CPU throttling (`container_cpu_cfs_throttled_*`).
+3. **Gunicorn logs:** `WORKER TIMEOUT` and worker restarts from long translations, plus app tracebacks. Correlate them by timestamp and request ID.
+4. **Request attributes of the failing calls:** payload size, language pair, file uploads and `api_key` label. Look for real-user patterns that CI never sends (large texts, rare pairs, unloaded models).
+5. **Dependencies and shared state:** Redis or key-database latency and connection errors, disk-full on model or db volumes.
+6. **Change correlation:** recent deploys, config or flag drift between pods, model index updates.
+
+Then add a regression test for whatever caused it, so CI covers that case.
+
+### 5. Execution proof
+
+_TBD: pytest output in `docs/execution-proof.txt`._
 
 ## Submission checklist
 

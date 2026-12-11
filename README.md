@@ -1,6 +1,8 @@
 # LibreTranslate QE Assignment: Multi-Tenant Gateway Tests
 
-> Status: **PLAN**. Strategy still to be agreed. Sections marked _TBD_ get filled in as we go.
+> Status: **DONE**. Suite executed against a live instance: **13 passed, 5 xfailed (known findings), 0 failed**. See [Execution proof](#5-execution-proof).
+>
+> Quick start: `scripts\setup_env.ps1` → `pip install -r requirements.txt` → `pytest`. See [Setup & How to Run](#setup--how-to-run-phase-1).
 
 ## Goal (40 min time-box)
 
@@ -35,10 +37,13 @@ These are ranked by impact on a **multi-tenant gateway**. The small bugs (#5 dea
 | Med | Internal exception text is returned to clients in 500 responses (information disclosure). | `abort(500, description=e)` | brief |
 | Med | `/suggest` has no `@access_check` (it's off by default). Once enabled, unauthenticated users can write to the database. | `suggest()` | brief |
 | Med | `/health` always returns `ok`. It's not a readiness signal, so pods without loaded models still get traffic. | `health()` | brief, readiness fixture |
+| Low | The translation cache is checked **before** the `char_limit` check. A long text already cached for a higher-limit tenant is returned to a lower-limit tenant without the check. | `translate()`: `trans_cache.hit` comes before `char_limit` | brief |
 | Low | Wildcard CORS with `Allow-Credentials` on every route. | `after_request` | brief |
 | Low | Dead `flood.report` after `abort`. Inconsistent 400/403 for missing vs. invalid keys. | `access_check` | T2/T3 |
 
-## Proposed test matrix (pick together)
+## Test matrix
+
+Implemented: T1–T5, T4b, T7–T10. **Not implemented: T6.** It needs the server restarted with `--trust-forwarded-for`, so the brief covers it instead.
 
 Tenants: `tenant-A` (limit 5 req/min), `tenant-B` (limit 100 req/min), plus anonymous callers.
 
@@ -151,10 +156,42 @@ Then add a regression test for whatever caused it, so CI covers that case.
 
 ### 5. Execution proof
 
-_TBD: pytest output in `docs/execution-proof.txt`._
+Full output: [`docs/execution-proof.txt`](docs/execution-proof.txt). This was a clean run with freshly generated keys, against `libretranslate/libretranslate@sha256:ebb53bc4…`, on 2026-12-11.
+
+```
+tests/test_gateway.py::test_t8_languages_contract PASSED
+tests/test_gateway.py::test_t8_health_contract PASSED
+tests/test_gateway.py::test_t1_valid_key_translates PASSED
+tests/test_gateway.py::test_t2_invalid_or_revoked_key_rejected[revoked] PASSED
+tests/test_gateway.py::test_t2_invalid_or_revoked_key_rejected[unknown] PASSED
+tests/test_gateway.py::test_t3_missing_key_rejected XFAIL (SECURITY ...)
+WARNING  lt-qe:test_gateway.py:72 tenant-A limit=5/min, workers=4 -> first 429 at request #8; statuses=[200, 200, 200, 200, 200, 200, 200, 429]
+tests/test_gateway.py::test_t4_tenant_limit_enforced PASSED
+tests/test_gateway.py::test_t4b_tenant_limit_is_exact XFAIL (RISK: i...)
+tests/test_gateway.py::test_t5_tenant_isolation PASSED
+tests/test_gateway.py::test_t7_char_limit_boundary_accepted PASSED
+tests/test_gateway.py::test_t7_char_limit_exceeded_rejected PASSED
+tests/test_gateway.py::test_t7_missing_required_param_rejected[q|source|target] PASSED (x3)
+tests/test_gateway.py::test_t9_owner_can_download PASSED
+tests/test_gateway.py::test_t9_download_requires_api_key XFAIL (SECU...)
+tests/test_gateway.py::test_t9_unknown_file_returns_404 XFAIL (BUG: ...)
+tests/test_gateway.py::test_t10_file_over_char_limit_rejected XFAIL
+======================== 13 passed, 5 xfailed in 5.95s ========================
+```
+
+**How to read the xfails:** each one is written as the *secure* expectation and marked `xfail(strict=True)`. Today they document the findings. Once fixed, they turn into XPASS, which fails the build, and that's the cue to flip them into regular regression tests. I confirmed each one fails for the intended reason by running with `--runxfail`:
+
+| Test | Secure expectation | Actual |
+|---|---|---|
+| T3 missing key | 400/401/403 | **200** (anonymous translation allowed) |
+| T4b exact limit | 429 on request 6 | 429 on **request 8** (per-worker counters) |
+| T9 download without key | 401/403 | **200** (another tenant's file downloaded) |
+| T9 unknown file | 404 | **500** |
+| T10 file about 10× over `char_limit` | 400/413 | **200** |
 
 ## Submission checklist
 
-- [ ] Private GitHub repo with ≥3 incremental commits
-- [ ] No API keys or credentials committed
+- [x] Private GitHub repo with ≥3 incremental commits (plan → brief → risk review → env → tests → proof)
+- [x] No API keys or credentials committed (keys are random per run, in gitignored `.env`; the proof file was checked for key values)
+- [x] Test script executed against a running instance, with the output in `docs/execution-proof.txt`
 - [ ] Public link to the raw AI chat session (export it from Claude Code yourself)

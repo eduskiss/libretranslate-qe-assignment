@@ -1,0 +1,42 @@
+﻿# Execution proof
+# Date: 2026-12-11 11:35:26 +02:00
+# Target: http://localhost:5000 (docker image: libretranslate/libretranslate sha256:ebb53bc483dba812ada3544e64ed47a3ead042cd48bd50f00c10dd079a7e0401)
+# Command: .\.venv\Scripts\python -m pytest
+============================= test session starts =============================
+platform win32 -- Python 3.14.10, pytest-9.2.0, pluggy-1.7.0 -- C:\Drive D\libretranslate-qe-assignment\.venv\Scripts\python.exe
+cachedir: .pytest_cache
+rootdir: C:\Drive D\libretranslate-qe-assignment
+configfile: pytest.ini
+testpaths: tests
+collecting ... collected 18 items
+
+tests/test_gateway.py::test_t8_languages_contract PASSED                 [  5%]
+tests/test_gateway.py::test_t8_health_contract PASSED                    [ 11%]
+tests/test_gateway.py::test_t1_valid_key_translates PASSED               [ 16%]
+tests/test_gateway.py::test_t2_invalid_or_revoked_key_rejected[revoked] PASSED [ 22%]
+tests/test_gateway.py::test_t2_invalid_or_revoked_key_rejected[unknown] PASSED [ 27%]
+tests/test_gateway.py::test_t3_missing_key_rejected XFAIL (SECURITY ...) [ 33%]
+tests/test_gateway.py::test_t4_tenant_limit_enforced 
+------------------------------- live log setup --------------------------------
+WARNING  lt-qe:test_gateway.py:72 tenant-A limit=5/min, workers=4 -> first 429 at request #8; statuses=[200, 200, 200, 200, 200, 200, 200, 429]
+PASSED                                                                   [ 38%]
+tests/test_gateway.py::test_t4b_tenant_limit_is_exact XFAIL (RISK: i...) [ 44%]
+tests/test_gateway.py::test_t5_tenant_isolation PASSED                   [ 50%]
+tests/test_gateway.py::test_t7_char_limit_boundary_accepted PASSED       [ 55%]
+tests/test_gateway.py::test_t7_char_limit_exceeded_rejected PASSED       [ 61%]
+tests/test_gateway.py::test_t7_missing_required_param_rejected[q] PASSED [ 66%]
+tests/test_gateway.py::test_t7_missing_required_param_rejected[source] PASSED [ 72%]
+tests/test_gateway.py::test_t7_missing_required_param_rejected[target] PASSED [ 77%]
+tests/test_gateway.py::test_t9_owner_can_download PASSED                 [ 83%]
+tests/test_gateway.py::test_t9_download_requires_api_key XFAIL (SECU...) [ 88%]
+tests/test_gateway.py::test_t9_unknown_file_returns_404 XFAIL (BUG: ...) [ 94%]
+tests/test_gateway.py::test_t10_file_over_char_limit_rejected XFAIL      [100%]
+
+=========================== short test summary info ===========================
+XFAIL tests/test_gateway.py::test_t3_missing_key_rejected - SECURITY FINDING: --api-keys does not require a key; anonymous requests fall back to the per-IP limit (fail-open)
+XFAIL tests/test_gateway.py::test_t4b_tenant_limit_is_exact - RISK: in-memory limiter counts per worker/pod; the effective limit is up to limit x workers x replicas (passes only by luck of routing)
+XFAIL tests/test_gateway.py::test_t9_download_requires_api_key - SECURITY FINDING: /download_file has no access_check; anyone holding the URL can fetch another tenant's document without a key
+XFAIL tests/test_gateway.py::test_t9_unknown_file_returns_404 - BUG: unknown filename -> unhandled FileNotFoundError (500) instead of 404
+XFAIL tests/test_gateway.py::test_t10_file_over_char_limit_rejected - SECURITY FINDING: char_limit is not enforced on uploaded files; the file is saved and translated before cost is charged
+======================== 13 passed, 5 xfailed in 5.95s ========================
+

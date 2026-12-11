@@ -135,19 +135,50 @@ Why this change:
 
 ### 3. CI/CD: removing the 5-minute model download from PR builds
 
-- **Pre-baked model image:** a scheduled or main-branch pipeline builds `lt-models:<argos-index-version>` with `--load-only` set to the languages under test (and the full set for release builds), then pushes it to the registry. PR builds `FROM` that image, or mount its layer, so pulling it takes seconds and the layer is cached on the runners.
-- **Cache key = model index version + language list.** The cache rebuilds only when that key changes, not on every PR.
-- **Two test tiers:** PR builds run the API/contract tests (like this suite) against a 2-language image. The full model matrix runs nightly or on release.
-- **Fallback:** where custom images aren't possible, use CI cache restore (e.g. `actions/cache`) of `~/.local/share/argos-translate` keyed the same way.
+**Principle:** models are a slow-changing **dependency**, not part of each build. Build them once, version them, and reuse them. A PR build should only rebuild the thin app layer.
+
+LibreTranslate already supports this. `docker/Dockerfile` has `ARG with_models` and `ARG models`, which run `scripts/install_models.py --load_only_lang_codes` at **build** time.
+
+**Pipeline layout:**
+
+```
+(A) models-base pipeline: nightly, or when models.lock changes
+    docker build -f docker/Dockerfile --build-arg with_models=true --build-arg models=en,es
+      -> registry/lt-base:models-<hash(models.lock)>      (models baked into a layer)
+    (full language set -> lt-base:models-full-<hash>, for nightly/release)
+
+(B) PR pipeline: every push
+    1. build:  FROM registry/lt-base:models-<hash>  + COPY app code only
+               (BuildKit --cache-from registry; the models layer is never rebuilt)
+    2. run:    service container; readiness gate polls /languages + 1 warm-up translate
+               (seconds, not minutes, because nothing downloads at startup)
+    3. test:   pytest black-box suite (this repo), JUnit report as a PR check
+    4. gate:   fail on any failure or XPASS (a fixed finding must be turned into a regression test)
+
+(C) nightly/release: full-model image, full language matrix, multi-replica tests (2 pods + Redis + LB)
+```
+
+**Key points:**
+- **Cache key = a `models.lock` file** listing the languages and the Argos package versions. Models change only when that file changes. PRs never trigger a download. A model upgrade becomes its own reviewable PR.
+- **Self-hosted or large runners:** the `lt-base` image stays in the local Docker cache, so the pull is close to zero. On hosted runners the registry pull of about 1–2 GB is still much faster and more reliable than downloading from the Argos index.
+- **Fallback** if the base image can't change: cache `~/.local/share/argos-translate` and `~/.local/cache` with `actions/cache`, keyed on `hash(models.lock)`, then start with `--load-only en,es` and without `--update-models`.
+- **No network dependency in PR builds:** the build shouldn't break when the Argos index is slow or down, which also makes it reproducible.
 - The readiness gate (poll for one warm-up translation) stays in the suite, so a slow runner gives a clear "not ready" failure rather than random test failures.
 
 ### 4. Production troubleshooting: intermittent HTTP 500s while CI is green
 
-"Intermittent" plus "CI green" points to something that differs between environments: load, state, pods or data. What we'd check first, in order:
+"Intermittent" plus "CI green" points to something that differs between environments. **CI runs a single container with 2 languages and tiny payloads against memory storage. Production runs N pods with all languages, real payloads, file uploads, and concurrency.** The bug most likely sits in that gap.
+
+**Suspects specific to this codebase, from our own review:**
+- **`/translate_file` → `/download_file` routed to a different pod.** The file sits in the first pod's `/tmp`, so the other pod raises an unhandled `FileNotFoundError`, which returns a **500**. That's exactly "intermittent" (it depends on LB routing), and **impossible to see in single-container CI.** T9 already showed that a missing file gives a 500.
+- **Worker OOM or timeout:** large texts or files, since there's no upload cap, or many workers each loading the models. The 500 comes from gunicorn killing a worker in the middle of a request.
+- **A pod that missed or failed its model load:** `/health` is static, so the pod gets traffic anyway and translation raises `Cannot translate text: …` (a 500).
+
+**Telemetry and logs to check first, in order:**
 
 1. **Error rate by pod/replica** (ingress and LB metrics, plus `--metrics` Prometheus `libretranslate_http_request_duration_seconds{status="500"}`). If the 500s come from one pod, suspect a bad node, an OOM, or a pod that missed its model load.
 2. **Pod events and restarts:** `kubectl get events`, `OOMKilled`, liveness-probe failures, CPU throttling (`container_cpu_cfs_throttled_*`).
-3. **Gunicorn logs:** `WORKER TIMEOUT` and worker restarts from long translations, plus app tracebacks. Correlate them by timestamp and request ID.
+3. **Gunicorn and app logs:** `WORKER TIMEOUT`, `Booting worker` (restarts), tracebacks containing `FileNotFoundError` or `Cannot translate text`. Split 500s by **route**: `/download_file` versus `/translate`. LibreTranslate doesn't log a request ID, so correlate through the ingress request ID (`X-Request-ID`) and timestamps. Adding a request ID is a quick follow-up.
 4. **Request attributes of the failing calls:** payload size, language pair, file uploads and `api_key` label. Look for real-user patterns that CI never sends (large texts, rare pairs, unloaded models).
 5. **Dependencies and shared state:** Redis or key-database latency and connection errors, disk-full on model or db volumes.
 6. **Change correlation:** recent deploys, config or flag drift between pods, model index updates.

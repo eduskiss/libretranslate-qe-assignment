@@ -1,0 +1,8 @@
+# Credentials: API keys are generated per run by scripts/setup_env.ps1
+.env
+*.db
+
+# Python
+__pycache__/
+.pytest_cache/
+.venv/

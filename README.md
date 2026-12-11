@@ -77,13 +77,30 @@ Out of scope for 40 min: real multi-replica tests (documented in the brief inste
 | 28–38 | Architectural brief (below) | #4 brief |
 | 38–40 | Push, sanity check | |
 
-## Setup & How to Run (Phase 1). _TBD: fill in with the exact commands_
+## Setup & How to Run (Phase 1)
 
-- **Prerequisites:** Docker, Python 3.11+, about 2 GB of disk for the image and models.
-- **Start:** `docker run -d --name lt-qe -p 5000:5000 -v lt-models:/home/libretranslate/.local -v lt-db:/app/db libretranslate/libretranslate --load-only en,es --api-keys --req-limit 100 --char-limit 500`
-- **Keys:** `scripts/setup_keys` runs `docker exec lt-qe ltmanage keys add 5` (tenant-A) and `... add 100` (tenant-B), then exports `LT_KEY_A`/`LT_KEY_B`. The keys are never committed (`.gitignore` covers `.env`).
-- **Run:** `pip install -r requirements.txt` then `pytest -v`
-- **Init time:** the first startup downloads the models (several minutes). The `lt-models` volume keeps them for later runs. The test fixture waits for readiness before any test runs.
+**Environment used:** Windows 11 with Docker Desktop 4.102 (engine 29.10), the official `libretranslate/libretranslate:latest` image, and Python 3.14 with pytest.
+
+**Prerequisites:** Docker, Python 3.11+, about 2 GB of disk for the image and models, and port 5000 free.
+
+```powershell
+# 1. Start LibreTranslate, wait for the models, create the tenant keys -> .env (gitignored)
+powershell -ExecutionPolicy Bypass -File scripts\setup_env.ps1
+
+# 2. Install the test dependencies
+py -m venv .venv
+.\.venv\Scripts\python -m pip install -r requirements.txt
+
+# 3. Run the black-box suite
+.\.venv\Scripts\python -m pytest -v
+```
+
+What `setup_env.ps1` does:
+- Starts the container: `--load-only en,es --api-keys --req-limit 100 --char-limit 500`. It uses the named volumes `lt-models` (model cache) and `lt-db` (key database).
+- **Initialization time:** it polls `GET /languages` until `en` and `es` are listed, with a 10-minute timeout. The first run downloads the models and takes several minutes. Later runs reuse the `lt-models` volume and start in seconds.
+- Creates **random** keys with `ltmanage keys add`: tenant-A at 5 requests/min, tenant-B at 100 requests/min, plus one key that is issued and then revoked. It writes them to `.env`, which is gitignored, so **no credentials are committed**.
+
+**Configuration for the tests:** env vars or `.env`: `LT_URL`, `LT_KEY_A`, `LT_KEY_B`, `LT_KEY_REVOKED`, `LT_WORKERS`. To point the suite at any other instance, set these variables. The tests use nothing but HTTP.
 
 ## Architectural Brief
 

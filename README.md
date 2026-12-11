@@ -28,14 +28,18 @@ Tenants: `tenant-A` (limit 5 req/min), `tenant-B` (limit 100 req/min), plus anon
 |---|---|---|---|
 | T1 | Valid key → `POST /translate` | 200, schema `{translatedText: str}` | P0 |
 | T2 | Invalid/revoked key | 403, schema `{error: str}` | P0 |
-| T3 | Missing key when the server is run with `--require-api-key-secret` (or origin) | 400, `{error}` | P0 |
-| T4 | tenant-A exceeds 5/min | 429 by request 6, `{error}` | P0 |
+| T3 | Missing key, server started with only `--api-keys` | **Documents the fail-open behaviour (risk #1):** the anonymous request returns 200. The test is marked xfail and labelled as a security finding. | P0 |
+| T4 | tenant-A sends requests past its 5/min limit | A 429 with `{error}` shows up **within 5 × workers + 5 requests**. The test logs which request number got the first 429. | P0 |
 | T5 | **Tenant isolation**: once A is throttled, B still gets 200 | 200 | P0 |
 | T6 | Spoofed `X-Forwarded-For` does not reset the anonymous limit | 429 persists (documents risk #6) | P1 |
 | T7 | Per-key `char_limit`: payload over the limit | 400, `{error}` | P1 |
 | T8 | Health and readiness: `GET /languages` 200 + schema, polled before the suite runs | gate | P0 |
 
 Out of scope for 40 min: real multi-replica tests (documented in the brief instead).
+
+**Finding while setting up:** the official image runs **4 gunicorn workers**, and the rate-limit counters are kept in memory by default. Each worker therefore counts separately, so a single container already shows the "N replicas means N × limit" problem. T4 is tolerant on purpose, and the request number of the first 429 serves as evidence. The fix is `--req-limit-storage redis://...` (shared storage). An optional follow-up is to rerun T4 with Redis and show that the 429 comes exactly on request 6.
+
+**Black-box boundary:** the tests use only HTTP (`requests`) against `LT_URL`. They don't import LibreTranslate code or touch its database. Creating keys with `ltmanage keys add` (through `docker exec`) is part of the **environment setup**, not of the tests. The keys are passed to the tests as env vars. I read the source only to choose the risks to test.
 
 ## Tooling (proposal)
 
@@ -53,6 +57,24 @@ Out of scope for 40 min: real multi-replica tests (documented in the brief inste
 | 28–38 | Architectural brief (below) | #4 brief |
 | 38–40 | Push, sanity check | |
 
-## Architectural Brief
+## Setup & How to Run (Phase 1). _TBD: fill in with the exact commands_
 
-_TBD: production deployment risks, testability change, CI/CD, troubleshooting, execution proof._
+- **Prerequisites:** Docker, Python 3.11+, about 2 GB of disk for the image and models.
+- **Start:** `docker run -d --name lt-qe -p 5000:5000 -v lt-models:/home/libretranslate/.local -v lt-db:/app/db libretranslate/libretranslate --load-only en,es --api-keys --req-limit 100 --char-limit 500`
+- **Keys:** `scripts/setup_keys` runs `docker exec lt-qe ltmanage keys add 5` (tenant-A) and `... add 100` (tenant-B), then exports `LT_KEY_A`/`LT_KEY_B`. The keys are never committed (`.gitignore` covers `.env`).
+- **Run:** `pip install -r requirements.txt` then `pytest -v`
+- **Init time:** the first startup downloads the models (several minutes). The `lt-models` volume keeps them for later runs. The test fixture waits for readiness before any test runs.
+
+## Architectural Brief. _TBD_
+
+- **Production deployment (K8s, N replicas):** shared state (rate-limit storage, the per-pod SQLite key database), API-key and rate-limit enforcement across pods, model initialization (readiness and startup probes, cold start), request routing (LB stickiness, X-Forwarded-For trust), resource contention (CPU/RAM per translation, worker count, HPA). For each: the risk, then the safeguard.
+- **Testability:** the single code change we'd make (candidate: a `/health/ready` endpoint plus rate-limit headers `X-RateLimit-Remaining`, or an injectable clock/limiter storage).
+- **CI/CD:** a pre-baked image with the models included, or a cached models volume, so PR builds skip the 5-minute download.
+- **Troubleshooting intermittent 500s while CI is green:** the telemetry and logs we'd check first.
+- **Execution proof:** the pytest output, pasted or linked from `docs/execution-proof.txt`.
+
+## Submission checklist
+
+- [ ] Private GitHub repo with ≥3 incremental commits
+- [ ] No API keys or credentials committed
+- [ ] Public link to the raw AI chat session (export it from Claude Code yourself)

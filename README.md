@@ -57,7 +57,7 @@ Tenants: `tenant-A` (limit 5 req/min), `tenant-B` (limit 100 req/min), plus anon
 | T6 | Spoofed `X-Forwarded-For` does not reset the anonymous limit | 429 persists (documents risk #6) | P1 |
 | T7 | Per-key `char_limit`: payload over the limit | 400, `{error}` | P1 |
 | T8 | Health and readiness: `GET /languages` 200 + schema, polled before the suite runs | gate | P0 |
-| T9 | **Cross-tenant file access:** tenant-A uploads a `.txt` with `/translate_file`, then `GET translatedFileUrl` with **no key** | Secure behaviour is 401/403. Current behaviour is 200, so the test is an xfail security finding. A random filename gets 404, not 500. | **P0** |
+| T9 | **Cross-tenant file access:** tenant-A uploads a `.txt` with `/translate_file`, then `GET translatedFileUrl` with **no key** | Secure behaviour is 401/403. Current behaviour is 200, so the test is an xfail security finding. A random filename should give 404; it currently gives **500** (xfail). | **P0** |
 | T10 | **File charging bypass:** upload a `.txt` about 10× larger than `char_limit` (500) | Secure behaviour is 400/413. Current behaviour is 200, so the test is an xfail finding. The payload is kept small so the test doesn't DoS the server. | P1 |
 
 Out of scope for 40 min: real multi-replica tests (documented in the brief instead).
@@ -219,6 +219,20 @@ tests/test_gateway.py::test_t10_file_over_char_limit_rejected XFAIL
 | T9 download without key | 401/403 | **200** (another tenant's file downloaded) |
 | T9 unknown file | 404 | **500** |
 | T10 file about 10× over `char_limit` | 400/413 | **200** |
+
+### Why the findings are not fixed here, and how to fix them
+
+**Scope:** this repo is a **black-box test suite** for the upstream LibreTranslate the team is adopting. The defects are in the product's code or deployment config, not in the tests. Patching the server under test would make the suite describe a product that doesn't exist. The QE deliverable is to make each risk **visible, reproducible and gated**. The strict xfails do that: when someone ships a fix, the build fails until the xfail becomes a regular regression test.
+
+| Finding | Root cause | Remediation | Type | Owner |
+|---|---|---|---|---|
+| T3: anonymous request returns 200 | `--api-keys` doesn't make keys mandatory | Start with `--require-api-key-origin` / `--require-api-key-secret`, or enforce keys at the ingress/API gateway | **Config** | Platform/deployment |
+| T4b: 429 on request 8, not 6 | `memory://` limiter, counters per worker and per pod | `--req-limit-storage redis://…` plus `--shared-storage` on the same HA Redis | **Config + infra** | Platform |
+| T9: download without a key returns 200 | `/download_file` has no `@access_check` and no ownership check | Add the access check, bind each file to its tenant (or use short-lived signed URLs), move files to shared object storage | **Code** | App/upstream |
+| T9: unknown file returns 500 | Unhandled `FileNotFoundError` | Return 404 when the file doesn't exist | **Code** (small) | App/upstream |
+| T10: oversized upload accepted | No `MAX_CONTENT_LENGTH`; `char_limit` not applied to files; cost charged after the request | Set an upload cap (app and ingress), check the size before saving, enforce `char_limit` on extracted text | **Code + config** | App/upstream + platform |
+
+**Verifying the fixes:** the config fixes (T3, T4b) can be proven without touching any code. Run the same suite against an instance started with `--require-api-key-secret` and a Redis-backed limiter. T3 and T4b should then XPASS, which turns the build red on purpose until those tests are promoted to regular regression tests. The code fixes would go upstream through a manually written PR, following the LibreTranslate contribution policy.
 
 ## Submission checklist
 

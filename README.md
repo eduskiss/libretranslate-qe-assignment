@@ -20,6 +20,24 @@ Notes from reading `libretranslate/app.py` (`access_check`, `Limiter` setup) and
 | 5 | `flood.report(...)` comes right after `abort(400)` in `access_check`, so it never runs. | Repeated keyless abuse never counts toward the flood ban. |
 | 6 | With `--trust-forwarded-for`, the client IP comes from the first `X-Forwarded-For` value, which the client controls. | Anonymous callers can dodge IP-based limits by spoofing that header. |
 
+## Risk register (prioritized, from a security and multi-tenancy review)
+
+These are ranked by impact on a **multi-tenant gateway**. The small bugs (#5 dead `flood.report`, the 400-vs-403 inconsistency) rank below everything here.
+
+| Sev | Risk | Evidence (`libretranslate/app.py`) | Covered by |
+|---|---|---|---|
+| **High** | **Authentication fails open:** `--api-keys` alone does not require a key. | `access_check`: `need_key` is set only by the origin/secret/fingerprint/under-attack flags. | T3 |
+| **High** | **Tenant limits aren't enforced across workers or pods:** the in-memory limiter runs per process. | `Limiter(storage_uri=args.req_limit_storage)`, default `memory://`, with 4 gunicorn workers. | T4 + brief |
+| **High** | **`/download_file` has no auth and isn't tied to a tenant.** Anyone with the URL can fetch another tenant's translated document. The files sit in each pod's `/tmp` for 30 minutes, so in Kubernetes a download routed to a different pod fails with a 500. | `download_file` has no `@access_check`. `get_upload_dir()` uses `tempfile.gettempdir()`. | **T9** + brief |
+| **High** | **Unbounded file upload, charged only afterwards:** there's no `MAX_CONTENT_LENGTH`. The file is saved and fully translated **before** the cost is deducted, and `char_limit` isn't enforced for files, so a single request can tie up a worker or fill the disk. | `translate_file`: `file.save()`, then `req_cost` is set. `default_limits_deduct_when` runs after the request. | **T10** (small, capped) + brief |
+| **High** | **API keys leak into telemetry and logs.** The raw `api_key` is a Prometheus label, and `/metrics` has no auth unless `--metrics-auth-token` is set. Keys are also accepted in the query string, so they end up in proxy access logs. | `measure_request` / `gauge_request` labels. `get_req_api_key` reads `request.values`. | brief |
+| Med | `X-Forwarded-For` spoofing gets around the per-IP limits (`--trust-forwarded-for`). | `get_remote_address()` | T6 (optional) |
+| Med | Internal exception text is returned to clients in 500 responses (information disclosure). | `abort(500, description=e)` | brief |
+| Med | `/suggest` has no `@access_check` (it's off by default). Once enabled, unauthenticated users can write to the database. | `suggest()` | brief |
+| Med | `/health` always returns `ok`. It's not a readiness signal, so pods without loaded models still get traffic. | `health()` | brief, readiness fixture |
+| Low | Wildcard CORS with `Allow-Credentials` on every route. | `after_request` | brief |
+| Low | Dead `flood.report` after `abort`. Inconsistent 400/403 for missing vs. invalid keys. | `access_check` | T2/T3 |
+
 ## Proposed test matrix (pick together)
 
 Tenants: `tenant-A` (limit 5 req/min), `tenant-B` (limit 100 req/min), plus anonymous callers.
@@ -34,6 +52,8 @@ Tenants: `tenant-A` (limit 5 req/min), `tenant-B` (limit 100 req/min), plus anon
 | T6 | Spoofed `X-Forwarded-For` does not reset the anonymous limit | 429 persists (documents risk #6) | P1 |
 | T7 | Per-key `char_limit`: payload over the limit | 400, `{error}` | P1 |
 | T8 | Health and readiness: `GET /languages` 200 + schema, polled before the suite runs | gate | P0 |
+| T9 | **Cross-tenant file access:** tenant-A uploads a `.txt` with `/translate_file`, then `GET translatedFileUrl` with **no key** | Secure behaviour is 401/403. Current behaviour is 200, so the test is an xfail security finding. A random filename gets 404, not 500. | **P0** |
+| T10 | **File charging bypass:** upload a `.txt` about 10× larger than `char_limit` (500) | Secure behaviour is 400/413. Current behaviour is 200, so the test is an xfail finding. The payload is kept small so the test doesn't DoS the server. | P1 |
 
 Out of scope for 40 min: real multi-replica tests (documented in the brief instead).
 
@@ -76,6 +96,8 @@ Out of scope for 40 min: real multi-replica tests (documented in the brief inste
 | **API-key enforcement** | (a) `--api-keys` on its own does **not** require a key. Anonymous calls fall back to the per-IP limit (fails open). (b) Keys live in a per-pod SQLite file (`db/api_keys.db`), so issuing or revoking a key reaches only one pod and the pods drift apart. (c) An invalid key returns 403 but a missing key returns 400, so the contract is inconsistent. | Require keys explicitly (`--require-api-key-origin`/`-secret`, or an auth check at the ingress/gateway). Use `--api-keys-remote` or a shared database as the single source of truth for keys. Add contract tests for 400/403/429. Alert on anonymous traffic share. |
 | **Model initialization** | Models download and load at startup (several minutes). A pod that receives traffic before it is ready returns errors or timeouts. Downloading on every pod start also hits the network and the model index. | Pre-bake the models into the image, or mount them read-only from a PVC. Use a `startupProbe` with a generous budget and a `readinessProbe` that does a real tiny `/translate`, not just `/languages`. |
 | **Request routing** | The per-IP fallback limit relies on the client IP. Behind an LB every request comes from the LB's IP (one shared bucket for all tenants), or, with `--trust-forwarded-for`, the client can spoof `X-Forwarded-For`. Long translations combined with LB or ingress timeouts lead to 502/504. | Trust `X-Forwarded-For` only from the ingress hop (the ingress overwrites the header rather than appending). Align the ingress, gunicorn `--timeout` and client timeouts. No sticky sessions should be needed once state is shared. |
+| **File translation** | `/download_file` needs no key and isn't tied to a tenant. Files live in each pod's `/tmp`, so a download routed to another pod fails with a 500, and the files disappear when the pod restarts. Uploads have no size cap, and they're charged only after the translation has finished. | Put files in shared object storage with short-lived signed URLs bound to the tenant. Add `@access_check` and an ownership check to downloads. Set `MAX_CONTENT_LENGTH` and an ingress body-size limit. Check the size before saving and enforce `char_limit` on extracted text. Or disable it with `--disable-files-translation` if no tenant needs it. |
+| **Secrets and telemetry hygiene** | Raw API keys appear as Prometheus labels, which leaks them and also causes a cardinality explosion. `/metrics` is open without `--metrics-auth-token`. Keys sent in the query string get logged. Exception text is returned in 500 responses. | Label metrics with a key hash or tenant ID. Require the metrics token, or expose `/metrics` only through a NetworkPolicy. Accept keys in the header/body only and redact them in ingress logs. Return generic 500 messages with a request ID. |
 | **Resource contention** | Translation is CPU- and RAM-heavy. Each gunicorn worker loads its own copy of the models, so memory grows with the worker count. OOM kills and CPU throttling cause latency spikes, worker timeouts and 500s. One noisy tenant can starve the others. | Set CPU/memory requests equal to limits, size workers to the cores available, and use `--char-limit` and per-key `char_limit`. Run the HPA on CPU or in-flight requests. Load-test per tenant. Consider separate node pools or per-tier deployments for large tenants. |
 
 ### 2. Testability: the single code change
